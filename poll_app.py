@@ -93,6 +93,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             poll_id TEXT NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
             name TEXT NOT NULL,
+            company TEXT DEFAULT '',
             note TEXT DEFAULT '',
             created_at TEXT DEFAULT (datetime('now', '+8 hours'))
         );
@@ -117,6 +118,16 @@ init_db()
 db2 = get_db()
 try:
     db2.execute("ALTER TABLE polls ADD COLUMN location TEXT DEFAULT ''")
+    db2.commit()
+except sqlite3.OperationalError:
+    pass  # column already exists
+finally:
+    db2.close()
+
+# Migrate respondents table — add company column
+db2 = get_db()
+try:
+    db2.execute("ALTER TABLE respondents ADD COLUMN company TEXT DEFAULT ''")
     db2.commit()
 except sqlite3.OperationalError:
     pass  # column already exists
@@ -362,7 +373,6 @@ async def home(request: Request):
             </select>
             <p style=font-size:13px;color:#8b949e>
                 系統將自動為範圍內每一天建立以此時長分割的時段
-            </p>
 
             <button type=submit class="btn btn-primary" style=margin-top:8px>📋 建立問卷 →</button>
         </form>
@@ -533,7 +543,7 @@ async def create_poll(request: Request):
 
 
 @router.get("/poll/{poll_id}", response_class=HTMLResponse)
-async def view_poll(poll_id: str, request: Request, admin: str = "", name: str = ""):
+async def view_poll(poll_id: str, request: Request, admin: str = "", name: str = "", company: str = "", note: str = ""):
     db = get_db()
     try:
         poll = db.execute("SELECT * FROM polls WHERE id = ?", (poll_id,)).fetchone()
@@ -601,8 +611,11 @@ async def view_poll(poll_id: str, request: Request, admin: str = "", name: str =
                 🔗 分享：<code style="background:#0d1117;padding:2px 6px;border-radius:3px">{}</code><br>
                 🔑 管理：<code style="background:#0d1117;padding:2px 6px;border-radius:3px">{}</code>
             </p>
+            <div style=display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap>
+                <button onclick="navigator.clipboard.writeText('{}');this.textContent='✅ 已複製'" class="btn btn-secondary btn-sm">📋 複製公開連結</button>
+            </div>
             """.format(admin_url, results_url, p('/manage/'+poll_id+'?admin='+admin),
-                       len(respondents), public_url, admin_url)
+                       len(respondents), public_url, admin_url, public_url)
 
         # ── Fill Form ──
         already_submitted = name and any(r["name"] == name for r in respondents)
@@ -612,13 +625,18 @@ async def view_poll(poll_id: str, request: Request, admin: str = "", name: str =
             html += '<p>填寫者：<strong>{}</strong></p>'.format(name)
             html += '<form method=post action={}>'.format(p("/submit/"+poll_id))
             html += '<input type=hidden name=name value="{}">'.format(name)
+            html += '<input type=hidden name=company value="">'
+            html += '<input type=hidden name=note value="">'
         elif not name:
-            html += '<form onsubmit="event.preventDefault();window.location.href=this.action+\'?name=\'+encodeURIComponent(this.name.value)">'
-            html += '<div class=grid-label>您的姓名</div>'
-            html += '<div style=display:flex;gap:8px>'
-            html += '<input type=text name=name placeholder="請輸入姓名" required style="flex:1;margin:0">'
-            html += '<button type=submit class="btn btn-primary btn-sm">開始填寫 →</button>'
+            html += '<form onsubmit="event.preventDefault();window.location.href=this.action+\'?name=\'+encodeURIComponent(this.name.value)+\'&company=\'+encodeURIComponent(this.company.value)+\'&note=\'+encodeURIComponent(this.note.value)">'
+            html += '<div class=grid-label>您的姓名 / 公司名稱</div>'
+            html += '<div style=display:flex;gap:8px;flex-wrap:wrap>'
+            html += '<input type=text name=name placeholder="請輸入姓名" required style="flex:1;min-width:140px;margin:0">'
+            html += '<input type=text name=company placeholder="公司名稱（選填）" style="flex:1;min-width:140px;margin:0">'
             html += '</div>'
+            html += '<div class=grid-label style=margin-top:8px>備註（選填）</div>'
+            html += '<input type=text name=note placeholder="例如：只能上午、下午要接小孩、線上參加" style="margin:0">'
+            html += '<div class=mt-12><button type=submit class="btn btn-primary btn-sm">開始填寫 →</button></div>'
             html += '</form>'
         elif already_submitted:
             html += '<p>✅ 您已填寫過此問卷。若需修改請聯繫管理員。</p>'
@@ -640,7 +658,7 @@ async def view_poll(poll_id: str, request: Request, admin: str = "", name: str =
 
             # Show existing respondents
             for r in respondents:
-                html += '<tr><td class=name-col>{}</td>'.format(r["name"])
+                html += '<tr><td class=name-col>{} <span style=font-size:10px;color:#8b949e;font-weight:400>{}</span></td>'.format(r["name"], r["company"] or "")
                 for s in slots:
                     st = responses.get("{}:{}".format(r['id'], s['id']), "")
                     cls = "yes-cell" if st == "yes" else ("no-cell" if st == "no" else "empty-cell")
@@ -672,6 +690,8 @@ async def view_poll(poll_id: str, request: Request, admin: str = "", name: str =
 async def submit_response(poll_id: str, request: Request):
     form = await request.form()
     name = form.get("name", "").strip()
+    company = form.get("company", "").strip()
+    note = form.get("note", "").strip()
     if not name:
         return RedirectResponse(p("/poll/{}".format(poll_id)), status_code=303)
 
@@ -685,10 +705,12 @@ async def submit_response(poll_id: str, request: Request):
                              (poll_id, name)).fetchone()
         if existing:
             respondent_id = existing["id"]
+            db.execute("UPDATE respondents SET company = ?, note = ? WHERE id = ?",
+                      (company, note, respondent_id))
             db.execute("DELETE FROM responses WHERE respondent_id = ?", (respondent_id,))
         else:
-            cur = db.execute("INSERT INTO respondents (poll_id, name) VALUES (?, ?)",
-                           (poll_id, name))
+            cur = db.execute("INSERT INTO respondents (poll_id, name, company, note) VALUES (?, ?, ?, ?)",
+                           (poll_id, name, company, note))
             respondent_id = cur.lastrowid
 
         slots = db.execute("SELECT id FROM time_slots WHERE poll_id = ?", (poll_id,)).fetchall()
@@ -787,7 +809,9 @@ async def view_results(poll_id: str, request: Request, admin: str = ""):
         # Grid table
         html += '<div class=slot-grid><table><thead><tr><th class=name-col>時段</th>'
         for r in respondents:
-            html += '<th class=name-col>{}</th>'.format(r["name"])
+            note_attr = ' title="備註: {}"'.format(r["note"]) if r["note"] else ''
+            html += '<th class=name-col{}>{} <span style=font-size:10px;color:#8b949e;font-weight:400>{}</span></th>'.format(
+                note_attr, r["name"], r["company"] or "")
         html += '<th style=color:#3fb950>可參加</th></tr></thead><tbody>'
 
         for s in slots:
@@ -1055,7 +1079,7 @@ async def api_results(poll_id: str, request: Request, admin: str = ""):
             "poll": dict(poll),
             "poll_locations": [dict(l) for l in locations],
             "time_slots": [dict(s) for s in slots],
-            "respondents": [{"id": r["id"], "name": r["name"]} for r in respondents],
+            "respondents": [{"id": r["id"], "name": r["name"], "company": r["company"] or ""} for r in respondents],
             "responses": responses
         }
     finally:
