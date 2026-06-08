@@ -3,6 +3,7 @@
 📅 會議／飯局時間統計問卷 — Meeting Poll
 =========================================
 免登入 · 選類型(會議/飯局) · 日期範圍 · 時長(小時)
+多地點支援（縣市＋地址）
 可掛載於 /meeting-poll/ 子路徑
 """
 import json, sqlite3, uuid, datetime, os, math
@@ -28,9 +29,25 @@ def p(path: str) -> str:
         path = "/" + path
     return PREFIX + path
 
+# Taiwan counties list
+TAIWAN_COUNTIES = [
+    "臺北市", "新北市", "桃園市", "臺中市", "臺南市", "高雄市",
+    "基隆市", "新竹市", "新竹縣", "苗栗縣", "彰化縣", "南投縣",
+    "雲林縣", "嘉義市", "嘉義縣", "屏東縣", "宜蘭縣", "花蓮縣",
+    "臺東縣", "澎湖縣", "金門縣", "連江縣",
+]
+
+def county_options(selected=""):
+    """Generate HTML <option> elements for county dropdown."""
+    opts = ['<option value="">選擇縣市</option>']
+    for c in TAIWAN_COUNTIES:
+        sel = ' selected' if c == selected else ''
+        opts.append(f'<option value="{c}"{sel}>{c}</option>')
+    return ''.join(opts)
+
 # ── Router & App ──────────────────────────────────────────
 router = APIRouter()
-app = FastAPI(title="Meeting Poll", version="2.0")
+app = FastAPI(title="Meeting Poll", version="2.1")
 
 # ── DB Init ────────────────────────────────────────────────
 
@@ -47,6 +64,7 @@ def init_db():
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             description TEXT DEFAULT '',
+            location TEXT DEFAULT '',
             poll_type TEXT NOT NULL DEFAULT '會議',
             date_from TEXT NOT NULL,
             date_to TEXT NOT NULL,
@@ -55,6 +73,13 @@ def init_db():
             duration_hours REAL NOT NULL DEFAULT 1.0,
             admin_token TEXT NOT NULL,
             created_at TEXT DEFAULT (datetime('now', '+8 hours'))
+        );
+        CREATE TABLE IF NOT EXISTS poll_locations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            poll_id TEXT NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+            county TEXT NOT NULL DEFAULT '',
+            address TEXT NOT NULL DEFAULT '',
+            sort_order INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS time_slots (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,11 +106,22 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_responses_ts ON responses(time_slot_id);
         CREATE INDEX IF NOT EXISTS idx_time_slots_poll ON time_slots(poll_id);
         CREATE INDEX IF NOT EXISTS idx_respondents_poll ON respondents(poll_id);
+        CREATE INDEX IF NOT EXISTS idx_poll_locations_poll ON poll_locations(poll_id);
     """)
     db.commit()
     db.close()
 
 init_db()
+
+# Migrate existing databases
+db2 = get_db()
+try:
+    db2.execute("ALTER TABLE polls ADD COLUMN location TEXT DEFAULT ''")
+    db2.commit()
+except sqlite3.OperationalError:
+    pass  # column already exists
+finally:
+    db2.close()
 
 # ── Helpers ───────────────────────────────────────────────
 
@@ -102,7 +138,7 @@ def generate_slots(date_from: str, date_to: str, t_start: str, t_end: str, durat
     start_min = hs * 60 + ms
     end_min = he * 60 + me
     dur_min = int(duration_h * 60)
-    
+
     current = d_from
     sort = 0
     while current <= d_to:
@@ -162,6 +198,23 @@ select { cursor: pointer; }
 .mt-12 { margin-top:12px; }
 .mt-20 { margin-top:20px; }
 .grid-label { font-weight:600; color:#c9d1d9; margin-bottom:8px; }
+
+/* ── Location badges ── */
+.loc-badge { display:inline-flex; align-items:center; gap:6px;
+    background:#1c2128; border:1px solid #30363d; border-radius:6px;
+    padding:6px 12px; margin:0 8px 8px 0; font-size:13px; }
+.loc-badge .county { color:#58a6ff; font-weight:600; }
+.loc-badge .addr { color:#c9d1d9; }
+
+/* ── Location rows ── */
+.location-row { display:flex; gap:8px; margin-bottom:8px; align-items:start; }
+.location-row select { flex:0 0 140px; margin-bottom:0; }
+.location-row input { flex:1; margin-bottom:0; }
+.location-row .btn-sm { flex:0 0 auto; margin-top:2px; }
+@media (max-width:640px) {
+    .location-row { flex-wrap:wrap; }
+    .location-row select { flex:1 1 100%; }
+}
 
 /* ── Type toggle ── */
 .type-toggle { display:flex; gap:12px; margin-bottom:16px; }
@@ -239,6 +292,7 @@ def render_page(title, body, extra=""):
 
 @router.get("/", response_class=HTMLResponse)
 async def home(request: Request):
+    county_opts = county_options()
     body = f"""
     <h1>📅 會議／飯局時間統計</h1>
     <p>建立免登入問卷，讓參與者勾選可參加時段，系統自動統計最佳時間。</p>
@@ -248,7 +302,23 @@ async def home(request: Request):
             <input type=text name=title placeholder="e.g. Q3 地熱開發進度會議" required>
 
             <div class=grid-label>📖 說明（選填）</div>
-            <textarea name=desc placeholder="地點、議程、注意事項等" rows=2></textarea>
+            <textarea name=desc placeholder="議程、注意事項等" rows=2></textarea>
+
+            <div class=grid-label>📍 地點（選填，可新增多個）</div>
+            <div id=locationContainer>
+                <div class=location-row>
+                    <select name=loc_county_0>{county_opts}</select>
+                    <input type=text name=loc_address_0 placeholder="詳細地址（選填）">
+                    <button type=button class="btn btn-danger btn-sm" onclick="removeLocationRow(this)" style="display:none">✕</button>
+                </div>
+            </div>
+            <button type=button class="btn btn-secondary btn-sm" onclick="addLocationRow()" style="margin-bottom:8px">＋ 新增地點</button>
+            <div style=display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap>
+                <button type=button class="btn btn-secondary btn-sm" onclick="addLocationPreset('','線上會議')">🌐 線上會議</button>
+                <button type=button class="btn btn-secondary btn-sm" onclick="addLocationPreset('臺北市','台北總公司')">🏢 台北總公司</button>
+                <button type=button class="btn btn-secondary btn-sm" onclick="addLocationPreset('高雄市','高雄分公司')">🏢 高雄分公司</button>
+                <button type=button class="btn btn-secondary btn-sm" onclick="clearAllLocations()">✕ 清除全部</button>
+            </div>
 
             <div class=grid-label>🎯 類型</div>
             <div class=type-toggle id=typeToggle>
@@ -300,6 +370,76 @@ async def home(request: Request):
     <p class=text-center><a href={p('/polls')} style=color:#58a6ff>查看所有問卷 →</a></p>
 
     <script>
+    let locIndex = 1;
+
+    function addLocationRow(county, address) {{
+        const container = document.getElementById('locationContainer');
+        const row = document.createElement('div');
+        row.className = 'location-row';
+        const idx = locIndex++;
+        const countyOpts = `{county_opts}`;
+        let countyHtml = countyOpts;
+        if (county) {{
+            countyHtml = countyOpts.replace(
+                '<option value="' + county + '">',
+                '<option value="' + county + '" selected>'
+            );
+        }}
+        row.innerHTML = `
+            <select name="loc_county_${{idx}}">${{countyHtml}}</select>
+            <input type="text" name="loc_address_${{idx}}" placeholder="詳細地址（選填）" value="${{address || ''}}">
+            <button type="button" class="btn btn-danger btn-sm" onclick="removeLocationRow(this)">✕</button>
+        `;
+        container.appendChild(row);
+    }}
+
+    function removeLocationRow(el) {{
+        const row = el.closest('.location-row');
+        const container = document.getElementById('locationContainer');
+        if (container.children.length > 1) {{
+            row.remove();
+        }} else {{
+            // Clear the last row instead of removing
+            row.querySelector('select').value = '';
+            row.querySelector('input[type=text]').value = '';
+        }}
+    }}
+
+    function addLocationPreset(county, address) {{
+        const rows = document.querySelectorAll('.location-row');
+        // Check if there's an empty row we can use
+        let used = false;
+        for (const row of rows) {{
+            const sel = row.querySelector('select');
+            const inp = row.querySelector('input[type=text]');
+            if (!sel.value && !inp.value) {{
+                sel.value = county;
+                inp.value = address;
+                used = true;
+                break;
+            }}
+        }}
+        if (!used) {{
+            addLocationRow(county, address);
+        }}
+    }}
+
+    function clearAllLocations() {{
+        const container = document.getElementById('locationContainer');
+        container.innerHTML = '';
+        locIndex = 0;
+        // Add one empty row
+        const idx = locIndex++;
+        const countyOpts = `{county_opts}`;
+        container.innerHTML = `
+            <div class="location-row">
+                <select name="loc_county_${{idx}}">${{countyOpts}}</select>
+                <input type="text" name="loc_address_${{idx}}" placeholder="詳細地址（選填）">
+                <button type="button" class="btn btn-danger btn-sm" onclick="removeLocationRow(this)" style="display:none">✕</button>
+            </div>
+        `;
+    }}
+
     const today = new Date();
     const tomorrow = new Date(today); tomorrow.setDate(today.getDate()+1);
     const nextWeek = new Date(today); nextWeek.setDate(today.getDate()+14);
@@ -342,17 +482,44 @@ async def create_poll(request: Request):
     duration_h = float(form.get("duration_hours", 1.0))
     description = form.get("desc", "").strip()
 
+    # Collect multi-locations from form
+    locations = {}
+    for key, val in form.multi_items():
+        if key.startswith("loc_county_"):
+            idx = key.replace("loc_county_", "")
+            if idx not in locations:
+                locations[idx] = {"county": "", "address": ""}
+            locations[idx]["county"] = val.strip()
+        elif key.startswith("loc_address_"):
+            idx = key.replace("loc_address_", "")
+            if idx not in locations:
+                locations[idx] = {"county": "", "address": ""}
+            locations[idx]["address"] = val.strip()
+
     # Generate slots
     slots = generate_slots(date_from, date_to, time_start, time_end, duration_h)
 
     db = get_db()
     try:
+        # Insert poll with location='' (backward compat)
         db.execute("""INSERT INTO polls
-            (id, title, description, poll_type, date_from, date_to,
+            (id, title, description, location, poll_type, date_from, date_to,
              time_start, time_end, duration_hours, admin_token)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)""",
             (poll_id, title, description, poll_type, date_from, date_to,
              time_start, time_end, duration_h, admin_token))
+
+        # Insert multi-locations
+        sort_order = 0
+        for idx in sorted(locations.keys(), key=int):
+            loc = locations[idx]
+            if loc["county"] or loc["address"]:
+                db.execute("""INSERT INTO poll_locations
+                    (poll_id, county, address, sort_order)
+                    VALUES (?, ?, ?, ?)""",
+                    (poll_id, loc["county"], loc["address"], sort_order))
+                sort_order += 1
+
         for s in slots:
             db.execute("""INSERT INTO time_slots
                 (poll_id, slot_date, time_start, time_end, sort_order)
@@ -375,6 +542,7 @@ async def view_poll(poll_id: str, request: Request, admin: str = "", name: str =
 
         slots = db.execute("SELECT * FROM time_slots WHERE poll_id = ? ORDER BY sort_order", (poll_id,)).fetchall()
         respondents = db.execute("SELECT * FROM respondents WHERE poll_id = ? ORDER BY created_at", (poll_id,)).fetchall()
+        locations = db.execute("SELECT * FROM poll_locations WHERE poll_id = ? ORDER BY sort_order", (poll_id,)).fetchall()
         is_admin = admin == poll["admin_token"]
 
         # Response matrix
@@ -385,56 +553,75 @@ async def view_poll(poll_id: str, request: Request, admin: str = "", name: str =
             "WHERE r.poll_id = ?", (poll_id,)).fetchall():
             responses[f"{r['rid']}:{r['time_slot_id']}"] = r["status"]
 
-        type_tag = f'<span class="tag tag-{"meeting" if poll["poll_type"]=="會議" else "dinner"}">{poll["poll_type"]}</span>'
-        dur_text = f'{poll["duration_hours"]:.1f}小時'.replace('.0小時', '小時')
-        html = f"""
-        <h1>📅 {poll['title']} {type_tag}</h1>
-        <p>{poll['description'] or '請勾選您可以參加的時段'}</p>
-        <p style=font-size:14px;color:#8b949e>
-            📅 {poll['date_from']} ~ {poll['date_to']} ·
-            ⏰ {fmt_time(poll['time_start'])}-{fmt_time(poll['time_end'])} ·
-            ⏱️ {dur_text} · 共 {len(slots)} 時段
-        </p>
-        """
+        type_tag = '<span class="tag tag-{}">{}</span>'.format(
+            "meeting" if poll["poll_type"]=="會議" else "dinner", poll["poll_type"])
+        dur_text = '{}小時'.format(poll["duration_hours"]).replace('.0小時', '小時')
+        html = ""
+        html += "<h1>📅 {} {}</h1>".format(poll['title'], type_tag)
+        html += "<p>{}</p>".format(poll['description'] or '請勾選您可以參加的時段')
+
+        # Location badges
+        if locations:
+            html += '<div style="margin-bottom:12px">'
+            for loc in locations:
+                badge = '<span class="loc-badge">'
+                if loc["county"]:
+                    badge += '<span class="county">{}</span>'.format(loc["county"])
+                if loc["address"]:
+                    badge += '<span class="addr">{}</span>'.format(loc["address"])
+                badge += '</span>'
+                html += badge
+            html += '</div>'
+        elif poll['location']:
+            # Fallback to old location column
+            html += '<p style=font-size:14px;color:#58a6ff>📍 {}</p>'.format(poll["location"])
+
+        html += '<p style=font-size:14px;color:#8b949e>'
+        html += '📅 {} ~ {} · ⏰ {}-{} · ⏱️ {} · 共 {} 時段'.format(
+            poll['date_from'], poll['date_to'],
+            fmt_time(poll['time_start']), fmt_time(poll['time_end']),
+            dur_text, len(slots))
+        html += '</p>'
 
         if is_admin:
-            admin_url = p(f"/poll/{poll_id}?admin={admin}")
-            results_url = p(f"/results/{poll_id}?admin={admin}")
-            public_url = p(f"/poll/{poll_id}")
-            html += f"""
+            admin_url = p("/poll/{}?admin={}".format(poll_id, admin))
+            results_url = p("/results/{}?admin={}".format(poll_id, admin))
+            public_url = p("/poll/{}".format(poll_id))
+            html += """
             <div class=admin-nav>
-                <a href={admin_url} class="btn btn-secondary btn-sm">📋 填寫問卷</a>
-                <a href={results_url} class="btn btn-secondary btn-sm">📊 查看統計</a>
-                <a href={p('/manage/'+poll_id+'?admin='+admin)} class="btn btn-secondary btn-sm">⚙️ 管理</a>
+                <a href={} class="btn btn-secondary btn-sm">📋 填寫問卷</a>
+                <a href={} class="btn btn-secondary btn-sm">📊 查看統計</a>
+                <a href={} class="btn btn-secondary btn-sm">⚙️ 管理</a>
             </div>
             <div class=stat-card>
-                <div class=num>{len(respondents)}</div>
+                <div class=num>{}</div>
                 <div class=lbl>已填寫人數</div>
             </div>
             <p style=font-size:14px;color:#8b949e>
-                🔗 分享：<code style="background:#0d1117;padding:2px 6px;border-radius:3px">{public_url}</code><br>
-                🔑 管理：<code style="background:#0d1117;padding:2px 6px;border-radius:3px">{admin_url}</code>
+                🔗 分享：<code style="background:#0d1117;padding:2px 6px;border-radius:3px">{}</code><br>
+                🔑 管理：<code style="background:#0d1117;padding:2px 6px;border-radius:3px">{}</code>
             </p>
-            """
+            """.format(admin_url, results_url, p('/manage/'+poll_id+'?admin='+admin),
+                       len(respondents), public_url, admin_url)
 
         # ── Fill Form ──
         already_submitted = name and any(r["name"] == name for r in respondents)
 
         html += '<div class=card>'
         if name and not already_submitted:
-            html += f'<p>填寫者：<strong>{name}</strong></p>'
-            html += f'<form method=post action={p("/submit/"+poll_id)}>'
-            html += f'<input type=hidden name=name value="{name}">'
+            html += '<p>填寫者：<strong>{}</strong></p>'.format(name)
+            html += '<form method=post action={}>'.format(p("/submit/"+poll_id))
+            html += '<input type=hidden name=name value="{}">'.format(name)
         elif not name:
-            html += f'<form onsubmit="event.preventDefault();window.location.href=this.action+\'?name=\'+encodeURIComponent(this.name.value)">'
-            html += f'<div class=grid-label>您的姓名</div>'
+            html += '<form onsubmit="event.preventDefault();window.location.href=this.action+\'?name=\'+encodeURIComponent(this.name.value)">'
+            html += '<div class=grid-label>您的姓名</div>'
             html += '<div style=display:flex;gap:8px>'
             html += '<input type=text name=name placeholder="請輸入姓名" required style="flex:1;margin:0">'
-            html += f'<button type=submit class="btn btn-primary btn-sm">開始填寫 →</button>'
+            html += '<button type=submit class="btn btn-primary btn-sm">開始填寫 →</button>'
             html += '</div>'
             html += '</form>'
         elif already_submitted:
-            html += f'<p>✅ 您已填寫過此問卷。若需修改請聯繫管理員。</p>'
+            html += '<p>✅ 您已填寫過此問卷。若需修改請聯繫管理員。</p>'
 
         if name and not already_submitted:
             # Group slots by date
@@ -445,37 +632,37 @@ async def view_poll(poll_id: str, request: Request, admin: str = "", name: str =
                     current_date = s["slot_date"]
                     d = date.fromisoformat(current_date)
                     weekday = ["一","二","三","四","五","六","日"][d.weekday()]
-                    html += f'<th colspan=3>{current_date} (週{weekday})</th>'
+                    html += '<th colspan=3>{} (週{})</th>'.format(current_date, weekday)
             html += '</tr><tr><th class=name-col></th>'
             for s in slots:
-                html += f'<th colspan=2>{s["time_start"]}-{s["time_end"]}</th>'
+                html += '<th colspan=2>{}-{}</th>'.format(s["time_start"], s["time_end"])
             html += '</tr></thead><tbody>'
 
             # Show existing respondents
             for r in respondents:
-                html += f'<tr><td class=name-col>{r["name"]}</td>'
+                html += '<tr><td class=name-col>{}</td>'.format(r["name"])
                 for s in slots:
-                    st = responses.get(f"{r['id']}:{s['id']}", "")
+                    st = responses.get("{}:{}".format(r['id'], s['id']), "")
                     cls = "yes-cell" if st == "yes" else ("no-cell" if st == "no" else "empty-cell")
                     val = "✓" if st == "yes" else ("✗" if st == "no" else "-")
-                    html += f'<td class={cls}>{val}</td>'
+                    html += '<td class={}>{}</td>'.format(cls, val)
                 html += '</tr>'
 
             # Current user row
-            html += f'<tr><td class=name-col style="background:#1c2128">{name} <span style=color:#8b949e>(你)</span></td>'
+            html += '<tr><td class=name-col style="background:#1c2128">{} <span style=color:#8b949e>(你)</span></td>'.format(name)
             for s in slots:
                 html += '<td class=empty-cell>'
                 html += '<div class=radio-group>'
-                html += f'<label><input type=radio name=slot_{s["id"]} value=yes><span class=radio-yes>○能</span></label>'
-                html += f'<label><input type=radio name=slot_{s["id"]} value=no checked><span class=radio-no>✗不能</span></label>'
+                html += '<label><input type=radio name=slot_{} value=yes><span class=radio-yes>○能</span></label>'.format(s["id"])
+                html += '<label><input type=radio name=slot_{} value=no checked><span class=radio-no>✗不能</span></label>'.format(s["id"])
                 html += '</div></td>'
             html += '</tr>'
             html += '</tbody></table></div>'
-            html += f'<div class=mt-20><button type=submit class="btn btn-primary">📤 送出問卷</button></div>'
+            html += '<div class=mt-20><button type=submit class="btn btn-primary">📤 送出問卷</button></div>'
             html += '</form>'
 
         html += '</div>'
-        html += f'<p class=text-center><a href={p("/")} style=color:#58a6ff>建立新問卷 →</a></p>'
+        html += '<p class=text-center><a href={} style=color:#58a6ff>建立新問卷 →</a></p>'.format(p("/"))
         return render_page(poll["title"], html)
     finally:
         db.close()
@@ -486,7 +673,7 @@ async def submit_response(poll_id: str, request: Request):
     form = await request.form()
     name = form.get("name", "").strip()
     if not name:
-        return RedirectResponse(p(f"/poll/{poll_id}"), status_code=303)
+        return RedirectResponse(p("/poll/{}".format(poll_id)), status_code=303)
 
     db = get_db()
     try:
@@ -506,7 +693,7 @@ async def submit_response(poll_id: str, request: Request):
 
         slots = db.execute("SELECT id FROM time_slots WHERE poll_id = ?", (poll_id,)).fetchall()
         for s in slots:
-            val = form.get(f"slot_{s['id']}")
+            val = form.get("slot_{}".format(s['id']))
             if val in ("yes", "no"):
                 db.execute("INSERT INTO responses (respondent_id, time_slot_id, status) VALUES (?, ?, ?)",
                           (respondent_id, s["id"], val))
@@ -514,7 +701,7 @@ async def submit_response(poll_id: str, request: Request):
     finally:
         db.close()
 
-    return RedirectResponse(p(f"/poll/{poll_id}?name={quote(name)}&submitted=1"), status_code=303)
+    return RedirectResponse(p("/poll/{}?name={}&submitted=1".format(poll_id, quote(name))), status_code=303)
 
 
 @router.get("/results/{poll_id}", response_class=HTMLResponse)
@@ -529,73 +716,97 @@ async def view_results(poll_id: str, request: Request, admin: str = ""):
 
         slots = db.execute("SELECT * FROM time_slots WHERE poll_id = ? ORDER BY sort_order", (poll_id,)).fetchall()
         respondents = db.execute("SELECT * FROM respondents WHERE poll_id = ? ORDER BY created_at", (poll_id,)).fetchall()
+        locations = db.execute("SELECT * FROM poll_locations WHERE poll_id = ? ORDER BY sort_order", (poll_id,)).fetchall()
 
         responses = {}
         for r in db.execute(
             "SELECT r.id as rid, r.name, rs.time_slot_id, rs.status "
             "FROM respondents r JOIN responses rs ON r.id=rs.respondent_id "
             "WHERE r.poll_id = ?", (poll_id,)).fetchall():
-            responses[f"{r['rid']}:{r['time_slot_id']}"] = r["status"]
+            responses["{}:{}".format(r['rid'], r['time_slot_id'])] = r["status"]
 
         # Per-slot counts
         slot_counts = {}
         for s in slots:
-            yes_count = sum(1 for r in respondents if responses.get(f"{r['id']}:{s['id']}") == "yes")
-            total = sum(1 for r in respondents if f"{r['id']}:{s['id']}" in responses)
+            yes_count = sum(1 for r in respondents if responses.get("{}:{}".format(r['id'], s['id'])) == "yes")
+            total = sum(1 for r in respondents if "{}:{}".format(r['id'], s['id']) in responses)
             slot_counts[s["id"]] = {"yes": yes_count, "total": total}
 
-        type_tag = f'<span class="tag tag-{"meeting" if poll["poll_type"]=="會議" else "dinner"}">{poll["poll_type"]}</span>'
-        dur_text = f'{poll["duration_hours"]:.1f}小時'.replace('.0小時', '小時')
-        html = f"""
-        <h1>📊 {poll['title']} {type_tag} — 統計</h1>
+        type_tag = '<span class="tag tag-{}">{}</span>'.format(
+            "meeting" if poll["poll_type"]=="會議" else "dinner", poll["poll_type"])
+        dur_text = '{}小時'.format(poll["duration_hours"]).replace('.0小時', '小時')
+        html = '<h1>📊 {} {} — 統計</h1>'.format(poll['title'], type_tag)
+        html += """
         <div class=admin-nav>
-            <a href={p('/poll/'+poll_id+'?admin='+admin)} class="btn btn-secondary btn-sm">📋 填寫</a>
-            <a href={p('/manage/'+poll_id+'?admin='+admin)} class="btn btn-secondary btn-sm">⚙️ 管理</a>
+            <a href={} class="btn btn-secondary btn-sm">📋 填寫</a>
+            <a href={} class="btn btn-secondary btn-sm">⚙️ 管理</a>
         </div>
+        """.format(p('/poll/'+poll_id+'?admin='+admin), p('/manage/'+poll_id+'?admin='+admin))
+
+        # Location badges
+        if locations:
+            html += '<div style="margin-bottom:12px">'
+            for loc in locations:
+                badge = '<span class="loc-badge">'
+                if loc["county"]:
+                    badge += '<span class="county">{}</span>'.format(loc["county"])
+                if loc["address"]:
+                    badge += '<span class="addr">{}</span>'.format(loc["address"])
+                badge += '</span>'
+                html += badge
+            html += '</div>'
+        elif poll['location']:
+            html += '<p style=font-size:14px;color:#58a6ff>📍 {}</p>'.format(poll["location"])
+
+        html += """
         <p style=font-size:14px;color:#8b949e>
-            📅 {poll['date_from']} ~ {poll['date_to']} · ⏱️ {dur_text} · {len(slots)} 時段
+            📅 {} ~ {} · ⏱️ {} · {} 時段
         </p>
         <div class=legend>
             <div class=legend-item><span class=legend-dot yes></span> 可參加</div>
             <div class=legend-item><span class=legend-dot no></span> 不可參加</div>
             <div class=legend-item><span class=legend-dot empty></span> 未填寫</div>
         </div>
-        """
+        """.format(poll['date_from'], poll['date_to'], dur_text, len(slots))
+
         # Stats
         html += '<div style=display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px>'
-        html += f'<div class=stat-card><div class=num>{len(respondents)}</div><div class=lbl>填寫人數</div></div>'
-        html += f'<div class=stat-card><div class=num>{len(slots)}</div><div class=lbl>時段數</div></div>'
+        html += '<div class=stat-card><div class=num>{}</div><div class=lbl>填寫人數</div></div>'.format(len(respondents))
+        html += '<div class=stat-card><div class=num>{}</div><div class=lbl>時段數</div></div>'.format(len(slots))
 
         if slots:
             best = max(slots, key=lambda s: slot_counts[s["id"]]["yes"])
             bc = slot_counts[best["id"]]
             d = date.fromisoformat(best["slot_date"])
             wd = ["一","二","三","四","五","六","日"][d.weekday()]
-            html += f'<div class=stat-card><div class=num style=color:#3fb950>{bc["yes"]}/{bc["total"]}</div>'
-            html += f'<div class=lbl>🏆 最佳：{d.isoformat()}({wd}) {fmt_time(best["time_start"])}-{fmt_time(best["time_end"])}</div></div>'
+            html += '<div class=stat-card><div class=num style=color:#3fb950>{}/{}</div>'.format(bc["yes"], bc["total"])
+            html += '<div class=lbl>🏆 最佳：{}({}) {}-{}</div></div>'.format(
+                d.isoformat(), wd, fmt_time(best["time_start"]), fmt_time(best["time_end"]))
         html += '</div>'
 
         # Grid table
         html += '<div class=slot-grid><table><thead><tr><th class=name-col>時段</th>'
         for r in respondents:
-            html += f'<th class=name-col>{r["name"]}</th>'
+            html += '<th class=name-col>{}</th>'.format(r["name"])
         html += '<th style=color:#3fb950>可參加</th></tr></thead><tbody>'
 
         for s in slots:
             d = date.fromisoformat(s["slot_date"])
             wd = ["一","二","三","四","五","六","日"][d.weekday()]
-            html += f'<tr><td class=name-col>{d.isoformat()}({wd})<br><span style=font-weight:400>{s["time_start"]}-{s["time_end"]}</span></td>'
+            html += '<tr><td class=name-col>{}({})<br><span style=font-weight:400>{}-{}</span></td>'.format(
+                d.isoformat(), wd, s["time_start"], s["time_end"])
             for r in respondents:
-                st = responses.get(f"{r['id']}:{s['id']}")
+                st = responses.get("{}:{}".format(r['id'], s['id']))
                 cls = "yes-cell" if st == "yes" else ("no-cell" if st == "no" else "empty-cell")
                 val = "✓" if st == "yes" else ("✗" if st == "no" else "-")
-                html += f'<td class={cls}>{val}</td>'
+                html += '<td class={}>{}</td>'.format(cls, val)
             sc = slot_counts[s["id"]]
-            html += f'<td class="count-cell count-yes">{sc["yes"]}/{sc["total"]}</td></tr>'
+            html += '<td class="count-cell count-yes">{}/{}</td></tr>'.format(sc["yes"], sc["total"])
 
         html += '</tbody></table></div>'
-        html += f'<div class=mt-20><a href={p("/api/results/"+poll_id+"?admin="+admin)} class="btn btn-secondary btn-sm">📥 匯出 JSON</a></div>'
-        return render_page(f"統計 — {poll['title']}", html)
+        html += '<div class=mt-20><a href={} class="btn btn-secondary btn-sm">📥 匯出 JSON</a></div>'.format(
+            p('/api/results/'+poll_id+'?admin='+admin))
+        return render_page("統計 — {}".format(poll['title']), html)
     finally:
         db.close()
 
@@ -609,45 +820,89 @@ async def manage_poll(poll_id: str, request: Request, admin: str = ""):
             return render_page("權限不足", "<h1>🔒 需要管理權限</h1>")
 
         slots = db.execute("SELECT * FROM time_slots WHERE poll_id = ? ORDER BY sort_order", (poll_id,)).fetchall()
-        type_tag = f'<span class="tag tag-{"meeting" if poll["poll_type"]=="會議" else "dinner"}">{poll["poll_type"]}</span>'
+        locations = db.execute("SELECT * FROM poll_locations WHERE poll_id = ? ORDER BY sort_order", (poll_id,)).fetchall()
 
-        dur_text = f'{poll["duration_hours"]:.1f}小時'.replace('.0小時', '小時')
-        html = f"""
-        <h1>⚙️ 管理 — {poll['title']} {type_tag}</h1>
+        type_tag = '<span class="tag tag-{}">{}</span>'.format(
+            "meeting" if poll["poll_type"]=="會議" else "dinner", poll["poll_type"])
+        dur_text = '{}小時'.format(poll["duration_hours"]).replace('.0小時', '小時')
+
+        county_opts = county_options()
+
+        html = '<h1>⚙️ 管理 — {} {}</h1>'.format(poll['title'], type_tag)
+        html += """
         <div class=admin-nav>
-            <a href={p('/poll/'+poll_id+'?admin='+admin)} class="btn btn-secondary btn-sm">📋 填寫</a>
-            <a href={p('/results/'+poll_id+'?admin='+admin)} class="btn btn-secondary btn-sm">📊 統計</a>
+            <a href={} class="btn btn-secondary btn-sm">📋 填寫</a>
+            <a href={} class="btn btn-secondary btn-sm">📊 統計</a>
         </div>
-        <div class=card>
-            <p style=font-size:14px;color:#8b949e>
-                📅 {poll['date_from']} ~ {poll['date_to']} · ⏱️ {dur_text}
-            </p>
-            <h2>現有時段 ({len(slots)})</h2>
-            <table style=width:100%;border-collapse:collapse>
-            <tr style=background:#1c2128>
-                <th style=padding:8px;text-align:left;border:1px solid #30363d>日期</th>
-                <th style=padding:8px;text-align:left;border:1px solid #30363d>時間</th>
-                <th style=padding:8px;text-align:left;border:1px solid #30363d>操作</th>
-            </tr>
-        """
+        """.format(p('/poll/'+poll_id+'?admin='+admin), p('/results/'+poll_id+'?admin='+admin))
+
+        # ── Locations section ──
+        html += '<div class=card>'
+        html += '<h2>📍 地點 ({} 個)</h2>'.format(len(locations))
+
+        # Add new location form
+        html += '<div style="margin-bottom:16px;padding:12px;background:#0d1117;border:1px solid #30363d;border-radius:6px">'
+        html += '<div class=grid-label>＋ 新增地點</div>'
+        html += '<form method=post action={} style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">'.format(
+            p('/add-location/'+poll_id))
+        html += '<select name=county style="flex:0 0 140px;margin:0">{}</select>'.format(county_opts)
+        html += '<input type=text name=address placeholder="詳細地址（選填）" style="flex:1;margin:0">'
+        html += '<input type=hidden name=admin value="{}">'.format(admin)
+        html += '<button type=submit class="btn btn-primary btn-sm">＋ 新增</button>'
+        html += '</form></div>'
+
+        # Existing locations
+        if locations:
+            html += '<table style=width:100%;border-collapse:collapse>'
+            html += '<tr style=background:#1c2128>'
+            html += '<th style=padding:8px;text-align:left;border:1px solid #30363d>縣市</th>'
+            html += '<th style=padding:8px;text-align:left;border:1px solid #30363d>地址</th>'
+            html += '<th style=padding:8px;text-align:left;border:1px solid #30363d>操作</th>'
+            html += '</tr>'
+            for loc in locations:
+                html += '<tr>'
+                html += '<td style=padding:8px;border:1px solid #30363d>{}</td>'.format(loc["county"] or '-')
+                html += '<td style=padding:8px;border:1px solid #30363d>{}</td>'.format(loc["address"] or '-')
+                html += '<td style=padding:8px;border:1px solid #30363d>'
+                html += '<form method=post action={} style=display:inline>'.format(p('/delete-location/'+poll_id))
+                html += '<input type=hidden name=loc_id value={}>'.format(loc["id"])
+                html += '<input type=hidden name=admin value={}>'.format(admin)
+                html += '<button class="btn btn-danger btn-sm">刪除</button></form></td></tr>'
+            html += '</table>'
+        else:
+            html += '<p style=color:#8b949e>尚未設定地點</p>'
+
+        html += '</div>'
+
+        # ── Time slots section ──
+        html += '<div class=card>'
+        html += '<h2>⏰ 現有時段 ({})</h2>'.format(len(slots))
+        html += '<table style=width:100%;border-collapse:collapse>'
+        html += '<tr style=background:#1c2128>'
+        html += '<th style=padding:8px;text-align:left;border:1px solid #30363d>日期</th>'
+        html += '<th style=padding:8px;text-align:left;border:1px solid #30363d>時間</th>'
+        html += '<th style=padding:8px;text-align:left;border:1px solid #30363d>操作</th>'
+        html += '</tr>'
         for s in slots:
             d = date.fromisoformat(s["slot_date"])
             wd = ["一","二","三","四","五","六","日"][d.weekday()]
-            html += f'<tr><td style=padding:8px;border:1px solid #30363d>{d.isoformat()} ({wd})</td>'
-            html += f'<td style=padding:8px;border:1px solid #30363d>{s["time_start"]}-{s["time_end"]}</td>'
-            html += f'<td style=padding:8px;border:1px solid #30363d>'
-            html += f'<form method=post action={p("/delete-slot/"+poll_id)} style=display:inline>'
-            html += f'<input type=hidden name=slot_id value={s["id"]}>'
-            html += f'<input type=hidden name=admin value={admin}>'
-            html += f'<button class="btn btn-danger btn-sm">刪除</button></form></td></tr>'
-
+            html += '<tr><td style=padding:8px;border:1px solid #30363d>{} ({})</td>'.format(d.isoformat(), wd)
+            html += '<td style=padding:8px;border:1px solid #30363d>{}-{}</td>'.format(s["time_start"], s["time_end"])
+            html += '<td style=padding:8px;border:1px solid #30363d>'
+            html += '<form method=post action={} style=display:inline>'.format(p("/delete-slot/"+poll_id))
+            html += '<input type=hidden name=slot_id value={}>'.format(s["id"])
+            html += '<input type=hidden name=admin value={}>'.format(admin)
+            html += '<button class="btn btn-danger btn-sm">刪除</button></form></td></tr>'
         html += '</table></div>'
-        html += f'<div class=card><h2>🗑️ 危險區域</h2>'
-        html += f'<form method=post action={p("/delete-poll/"+poll_id)} onsubmit="return confirm(\'確定刪除整份問卷？資料將永久遺失！\')">'
-        html += f'<input type=hidden name=admin value={admin}>'
-        html += f'<button class="btn btn-danger">🗑️ 刪除整份問卷</button></form></div>'
-        html += f'<p class=text-center><a href={p("/polls")} style=color:#58a6ff>所有問卷 →</a></p>'
-        return render_page(f"管理 — {poll['title']}", html)
+
+        # ── Danger zone ──
+        html += '<div class=card><h2>🗑️ 危險區域</h2>'
+        html += '<form method=post action={} onsubmit="return confirm(\'確定刪除整份問卷？資料將永久遺失！\')">'.format(
+            p("/delete-poll/"+poll_id))
+        html += '<input type=hidden name=admin value={}>'.format(admin)
+        html += '<button class="btn btn-danger">🗑️ 刪除整份問卷</button></form></div>'
+        html += '<p class=text-center><a href={} style=color:#58a6ff>所有問卷 →</a></p>'.format(p("/polls"))
+        return render_page("管理 — {}".format(poll['title']), html)
     finally:
         db.close()
 
@@ -667,7 +922,7 @@ async def delete_slot(poll_id: str, request: Request):
         db.commit()
     finally:
         db.close()
-    return RedirectResponse(p(f"/manage/{poll_id}?admin={admin}"), status_code=303)
+    return RedirectResponse(p("/manage/{}?admin={}".format(poll_id, admin)), status_code=303)
 
 
 @router.post("/delete-poll/{poll_id}")
@@ -681,12 +936,59 @@ async def delete_poll(poll_id: str, request: Request):
             return RedirectResponse(p("/"), status_code=303)
         db.execute("DELETE FROM responses WHERE time_slot_id IN (SELECT id FROM time_slots WHERE poll_id = ?)", (poll_id,))
         db.execute("DELETE FROM time_slots WHERE poll_id = ?", (poll_id,))
+        db.execute("DELETE FROM poll_locations WHERE poll_id = ?", (poll_id,))
         db.execute("DELETE FROM respondents WHERE poll_id = ?", (poll_id,))
         db.execute("DELETE FROM polls WHERE id = ?", (poll_id,))
         db.commit()
     finally:
         db.close()
     return RedirectResponse(p("/polls"), status_code=303)
+
+
+@router.post("/add-location/{poll_id}")
+async def add_location(poll_id: str, request: Request):
+    form = await request.form()
+    admin = form.get("admin", "")
+    county = form.get("county", "").strip()
+    address = form.get("address", "").strip()
+
+    db = get_db()
+    try:
+        poll = db.execute("SELECT * FROM polls WHERE id = ?", (poll_id,)).fetchone()
+        if not poll or admin != poll["admin_token"]:
+            return RedirectResponse(p("/"), status_code=303)
+
+        if county or address:
+            # Get next sort_order
+            max_sort = db.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) as mx FROM poll_locations WHERE poll_id = ?",
+                (poll_id,)).fetchone()["mx"]
+            db.execute("""INSERT INTO poll_locations (poll_id, county, address, sort_order)
+                VALUES (?, ?, ?, ?)""", (poll_id, county, address, max_sort + 1))
+            db.commit()
+    finally:
+        db.close()
+
+    return RedirectResponse(p("/manage/{}?admin={}".format(poll_id, admin)), status_code=303)
+
+
+@router.post("/delete-location/{poll_id}")
+async def delete_location(poll_id: str, request: Request):
+    form = await request.form()
+    admin = form.get("admin", "")
+    loc_id = int(form.get("loc_id", 0))
+
+    db = get_db()
+    try:
+        poll = db.execute("SELECT * FROM polls WHERE id = ?", (poll_id,)).fetchone()
+        if not poll or admin != poll["admin_token"]:
+            return RedirectResponse(p("/"), status_code=303)
+        db.execute("DELETE FROM poll_locations WHERE id = ? AND poll_id = ?", (loc_id, poll_id))
+        db.commit()
+    finally:
+        db.close()
+
+    return RedirectResponse(p("/manage/{}?admin={}".format(poll_id, admin)), status_code=303)
 
 
 @router.get("/polls", response_class=HTMLResponse)
@@ -696,27 +998,33 @@ async def list_polls(request: Request):
         polls = db.execute("""
             SELECT p.id, p.title, p.poll_type, p.date_from, p.date_to, p.created_at,
                    (SELECT COUNT(*) FROM respondents WHERE poll_id = p.id) as resp_count,
-                   (SELECT COUNT(*) FROM time_slots WHERE poll_id = p.id) as slot_count
+                   (SELECT COUNT(*) FROM time_slots WHERE poll_id = p.id) as slot_count,
+                   (SELECT COUNT(*) FROM poll_locations WHERE poll_id = p.id) as loc_count
             FROM polls p ORDER BY p.created_at DESC
         """).fetchall()
 
-        html = f"""
-        <h1>📋 所有問卷</h1>
-        <p><a href={p('/')} class="btn btn-primary">＋ 建立新問卷</a></p>
-        """
+        html = '<h1>📋 所有問卷</h1>'
+        html += '<p><a href={} class="btn btn-primary">＋ 建立新問卷</a></p>'.format(p('/'))
         if not polls:
             html += '<p style=color:#8b949e>尚未建立任何問卷</p>'
         else:
             for pp in polls:
-                tag = f'<span class="tag tag-{"meeting" if pp["poll_type"]=="會議" else "dinner"}">{pp["poll_type"]}</span>'
-                html += f"""
+                tag = '<span class="tag tag-{}">{}</span>'.format(
+                    "meeting" if pp["poll_type"]=="會議" else "dinner", pp["poll_type"])
+                loc_info = ''
+                if pp["loc_count"] > 0:
+                    loc_info = '📍 {} 個地點 · '.format(pp["loc_count"])
+                html += """
                 <div class=card>
-                    <h2 style=margin:0;font-size:1.1rem>{pp['title']} {tag}</h2>
+                    <h2 style=margin:0;font-size:1.1rem>{} {}</h2>
                     <p style=font-size:13px;color:#8b949e>
-                        📅 {pp['date_from']}~{pp['date_to']} · {pp['slot_count']} 時段 · {pp['resp_count']} 人填寫 · {pp['created_at']}
+                        {} {}~{} · {} 時段 · {} 人填寫 · {}
                     </p>
-                    <a href={p('/poll/'+pp['id'])} class="btn btn-secondary btn-sm">📋 填寫</a>
-                </div>"""
+                    <a href={} class="btn btn-secondary btn-sm">📋 填寫</a>
+                </div>
+                """.format(pp['title'], tag, loc_info, pp['date_from'], pp['date_to'],
+                          pp['slot_count'], pp['resp_count'], pp['created_at'],
+                          p('/poll/'+pp['id']))
         return render_page("所有問卷", html)
     finally:
         db.close()
@@ -734,6 +1042,7 @@ async def api_results(poll_id: str, request: Request, admin: str = ""):
 
         slots = db.execute("SELECT * FROM time_slots WHERE poll_id = ? ORDER BY sort_order", (poll_id,)).fetchall()
         respondents = db.execute("SELECT * FROM respondents WHERE poll_id = ? ORDER BY created_at", (poll_id,)).fetchall()
+        locations = db.execute("SELECT * FROM poll_locations WHERE poll_id = ? ORDER BY sort_order", (poll_id,)).fetchall()
 
         responses = []
         for r in db.execute(
@@ -744,6 +1053,7 @@ async def api_results(poll_id: str, request: Request, admin: str = ""):
 
         return {
             "poll": dict(poll),
+            "poll_locations": [dict(l) for l in locations],
             "time_slots": [dict(s) for s in slots],
             "respondents": [{"id": r["id"], "name": r["name"]} for r in respondents],
             "responses": responses
@@ -765,6 +1075,6 @@ app.include_router(router)
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 8001))
-    print(f"📅 Meeting Poll v2 running at http://localhost:{port}")
-    print(f"   Open http://localhost:{port} to create a poll")
+    print("📅 Meeting Poll v2.1 running at http://localhost:{}".format(port))
+    print("   Open http://localhost:{} to create a poll".format(port))
     uvicorn.run("poll_app:app", host="0.0.0.0", port=port, reload=True)
